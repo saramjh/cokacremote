@@ -114,9 +114,14 @@ describe("remote development MCP server", () => {
         ]),
       );
 
+      const bootstrap = await client.callTool({ name: "project_context_bootstrap", arguments: {} });
+      expect(bootstrap.isError).not.toBe(true);
+      const contextHandle = (bootstrap.structuredContent as Record<string, unknown> | undefined)?.contextHandle;
+      expect(contextHandle).toEqual(expect.any(String));
       const scriptResult = await client.callTool({
         name: "run_script",
         arguments: {
+          contextHandle,
           runtime: "node",
           script: "console.log(6 * 7)",
           yieldTimeMs: 2000,
@@ -131,7 +136,7 @@ describe("remote development MCP server", () => {
 
       const writeResult = await client.callTool({
         name: "write_file",
-        arguments: { path: "hello.txt", content: "hello MCP\n" },
+        arguments: { contextHandle, path: "hello.txt", content: "hello MCP\n" },
       });
       expect(writeResult.isError).not.toBe(true);
 
@@ -195,6 +200,10 @@ describe("remote development MCP server", () => {
     const listed = (await listResponse.json()) as JsonRpcResponse;
     expect(listed.result?.tools?.map((tool) => tool.name)).toContain("exec_command");
 
+    const bootstrapResponse = await post({ jsonrpc: "2.0", id: 15, method: "tools/call", params: { name: "project_context_bootstrap", arguments: {} } });
+    const bootstrap = await bootstrapResponse.json() as JsonRpcResponse;
+    const contextHandle = bootstrap.result?.structuredContent?.contextHandle;
+    expect(contextHandle).toEqual(expect.any(String));
     const startResponse = await post({
       jsonrpc: "2.0",
       id: 12,
@@ -202,7 +211,9 @@ describe("remote development MCP server", () => {
       params: {
         name: "exec_command",
         arguments: {
+          contextHandle,
           cmd: "node -e \"setTimeout(() => console.log('stateless-ok'), 100)\"",
+          login: false,
           yieldTimeMs: 0,
         },
       },

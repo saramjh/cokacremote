@@ -41,7 +41,7 @@ describe("OAuth 2.1 MCP authorization", () => {
   beforeAll(async () => {
     temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "remote-dev-mcp-oauth-test-"));
     const stateDirectory = path.join(temporaryDirectory, "oauth");
-    await mkdir(stateDirectory, { mode: 0o755 });
+    await mkdir(stateDirectory, { mode: 0o700 });
     stateFile = path.join(stateDirectory, "state.json");
     const port = await reservePort();
     baseUrl = `http://127.0.0.1:${port}`;
@@ -318,9 +318,161 @@ describe("OAuth 2.1 MCP authorization", () => {
     expect(revokedRequest.status).toBe(401);
 
     expect((await stat(stateFile)).mode & 0o777).toBe(0o600);
-    expect((await stat(path.dirname(stateFile))).mode & 0o777).toBe(0o755);
+    // Private OAuth state directory is intentionally owner-only (src/oauth.ts).
+    expect((await stat(path.dirname(stateFile))).mode & 0o777).toBe(0o700);
     const persisted = await readFile(stateFile, "utf8");
     expect(persisted).not.toContain(tokens.access_token);
     expect(persisted).not.toContain(tokens.refresh_token);
+  });
+
+  it("supports omitted resource, empty scope, and client_secret_basic for Google-style OAuth clients", async () => {
+    const metadataResponse = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`);
+    expect(metadataResponse.status).toBe(200);
+    expect(await metadataResponse.json()).toMatchObject({
+      token_endpoint_auth_methods_supported: expect.arrayContaining([
+        "client_secret_post",
+        "client_secret_basic",
+        "none",
+      ]),
+      revocation_endpoint_auth_methods_supported: expect.arrayContaining([
+        "client_secret_post",
+        "client_secret_basic",
+        "none",
+      ]),
+    });
+
+    const redirectUri =
+      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test";
+    const registrationResponse = await fetch(`${baseUrl}/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        redirect_uris: [
+          "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-test",
+          redirectUri,
+        ],
+        token_endpoint_auth_method: "client_secret_post",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        client_name: "Google",
+      }),
+    });
+    expect(registrationResponse.status).toBe(201);
+    const registered = (await registrationResponse.json()) as {
+      client_id: string;
+      client_secret: string;
+    };
+    expect(registered.client_secret).toBeTruthy();
+
+    const basicClientResponse = await fetch(`${baseUrl}/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "client_secret_basic",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        client_name: "Basic Client",
+      }),
+    });
+    expect(basicClientResponse.status).toBe(201);
+
+    const codeVerifier = randomBytes(48).toString("base64url");
+    const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
+    const authParams = {
+      client_id: registered.client_id,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      code_challenge: codeChallenge,
+      code_challenge_method: "S256",
+      scope: "",
+      state: "google-state",
+    };
+
+    const loginPage = await fetch(`${baseUrl}/authorize?${form(authParams)}`, {
+      redirect: "manual",
+    });
+    expect(loginPage.status).toBe(200);
+    expect(loginPage.headers.get("content-security-policy")).toContain(
+      "form-action 'self' https://oauth-redirect.googleusercontent.com https:",
+    );
+
+    const approvedLogin = await fetch(`${baseUrl}/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form({ ...authParams, access_key: "oauth-login-secret" }),
+      redirect: "manual",
+    });
+    expect(approvedLogin.status).toBe(303);
+    const callback = new URL(approvedLogin.headers.get("location")!);
+    const code = callback.searchParams.get("code")!;
+    expect(code).toBeTruthy();
+
+    const tokenResponse = await fetch(`${baseUrl}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form({
+        grant_type: "authorization_code",
+        client_id: registered.client_id,
+        client_secret: registered.client_secret,
+        code,
+        code_verifier: codeVerifier,
+        redirect_uri: redirectUri,
+      }),
+    });
+    expect(tokenResponse.status).toBe(200);
+    const tokens = (await tokenResponse.json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+
+    const basicHeader =
+      "Basic " +
+      Buffer.from(`${registered.client_id}:${registered.client_secret}`).toString("base64");
+    const refreshResponse = await fetch(`${baseUrl}/token`, {
+      method: "POST",
+      headers: {
+        authorization: basicHeader,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: form({
+        grant_type: "refresh_token",
+        refresh_token: tokens.refresh_token,
+      }),
+    });
+    expect(refreshResponse.status).toBe(200);
+    const refreshed = (await refreshResponse.json()) as {
+      access_token: string;
+    };
+
+    const mcpResponse = await fetch(resourceUrl, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${refreshed.access_token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "google-test", version: "1.0" },
+        },
+      }),
+    });
+    expect(mcpResponse.status).toBe(200);
+
+    const revokeResponse = await fetch(`${baseUrl}/revoke`, {
+      method: "POST",
+      headers: {
+        authorization: basicHeader,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: form({ token: refreshed.access_token }),
+    });
+    expect(revokeResponse.status).toBe(200);
   });
 });

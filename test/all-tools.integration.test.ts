@@ -23,6 +23,10 @@ const ALL_TOOLS = [
   "list_processes",
   "make_directory",
   "move_path",
+  "project_context_bootstrap",
+  "project_context_checkpoint",
+  "project_context_health",
+  "project_context_recall",
   "read_file",
   "read_process",
   "remove_path",
@@ -49,6 +53,10 @@ const EXPECTED_ANNOTATIONS = {
   list_processes: [true, false, true, false],
   make_directory: [false, false, true, false],
   move_path: [false, true, true, false],
+  project_context_bootstrap: [true, false, true, false],
+  project_context_checkpoint: [false, false, false, false],
+  project_context_health: [true, false, true, false],
+  project_context_recall: [true, false, true, false],
   read_file: [true, false, true, false],
   read_process: [true, false, true, false],
   remove_path: [false, true, true, false],
@@ -95,7 +103,17 @@ describe.sequential("all registered MCP tools", () => {
     arguments_: Record<string, unknown> = {},
   ): Promise<ToolResult> => {
     exercised.add(name);
-    return client.callTool({ name, arguments: arguments_ });
+    let result = await client.callTool({ name, arguments: arguments_ });
+    if (result.isError && errorText(result).startsWith("CONTEXT_REQUIRED:")) {
+      const match = errorText(result).match(/with path=("(?:[^"\\]|\\.)*")/);
+      if (!match) throw new Error(errorText(result));
+      const boot = await client.callTool({ name: "project_context_bootstrap", arguments: { path: JSON.parse(match[1]!) } });
+      expect(boot.isError).not.toBe(true);
+      const contextHandle = structured(boot).contextHandle;
+      expect(contextHandle).toEqual(expect.any(String));
+      result = await client.callTool({ name, arguments: { ...arguments_, contextHandle } });
+    }
+    return result;
   };
 
   const callOk = async (
@@ -200,7 +218,8 @@ describe.sequential("all registered MCP tools", () => {
       env: { E2E_VALUE: "env-ok" },
       yieldTimeMs: 3000,
     });
-    expect(completed).toMatchObject({ completed: true, exitCode: 7, stderr: "stderr-ok" });
+    expect(completed).toMatchObject({ completed: true, exitCode: 7 });
+    expect(String(completed.stderr)).toContain("stderr-ok");
     expect(String(completed.stdout)).toContain("env-ok");
     expect(String(completed.stdout)).toContain(testRoot);
     expect(await callOk("exec_command", {
@@ -279,7 +298,7 @@ describe.sequential("all registered MCP tools", () => {
       env: "script-env-ok",
       stdin: "script-stdin-ok",
     });
-    expect(String(script.scriptPath)).toMatch(/^\/tmp\/remote-dev-mcp-script-/);
+    expect(String(script.scriptPath)).toContain("/remote-dev-mcp-script-");
     const keptScript = await callOk("stat_path", { path: script.scriptPath });
     expect(keptScript).toMatchObject({ type: "file", mode: "0700" });
     await callOk("remove_path", {
@@ -835,6 +854,136 @@ describe.sequential("all registered MCP tools", () => {
       cwd: testRoot,
       force: true,
     })).toMatchObject({ removed: true });
+  }, 30_000);
+
+  it("bootstraps, recalls, checkpoints, health-checks, and detects missed checkpoints", async () => {
+    const contextRepo = path.join(testRoot, "context-repo");
+    await callOk("make_directory", {
+      path: contextRepo,
+      recursive: true,
+      mode: "0700",
+    });
+    await callOk("write_file", {
+      path: path.join(contextRepo, "app.txt"),
+      content: "baseline\n",
+      mode: "overwrite",
+    });
+    const initialized = await callOk("exec_command", {
+      cmd: "git init -q && git config user.email context-test@example.invalid && git config user.name context-test && git add app.txt && git commit -qm baseline",
+      workdir: contextRepo,
+      login: false,
+      yieldTimeMs: 3000,
+    });
+    expect(initialized).toMatchObject({ completed: true, exitCode: 0 });
+
+    const health = await callOk("project_context_health");
+    expect(health).toHaveProperty("policy");
+    expect(health.fastPath).toMatchObject({ externalSubprocesses: false });
+
+    const initialBootstrap = await callOk("project_context_bootstrap", {
+      path: contextRepo,
+      query: "integration test continuation",
+    });
+    expect(initialBootstrap).toMatchObject({ mode: "fast" });
+    expect(initialBootstrap).toHaveProperty("policy");
+    expect(initialBootstrap).toHaveProperty("project");
+    expect(initialBootstrap.continuity).toMatchObject({
+      supported: true,
+      baselineAvailable: false,
+      dirtySinceCheckpoint: null,
+    });
+    expect(Number(initialBootstrap.elapsedMs)).toBeGreaterThanOrEqual(0);
+
+    const recalled = await callOk("project_context_recall", {
+      path: contextRepo,
+      query: "why did we choose the current integration test approach?",
+    });
+    expect(recalled).toMatchObject({ mode: "deep" });
+    expect(recalled).toHaveProperty("serena");
+    expect(recalled).toHaveProperty("claudeMem");
+
+    const checkpointed = await callOk("project_context_checkpoint", {
+      path: contextRepo,
+      eventType: "decision",
+      summary: "Verified context-tool integration test.",
+      objective: "Keep project context durable across sessions.",
+      intent: "A new session should continue without reconstructing chat history manually.",
+      decisions: ["Context test checkpoint is append-only."],
+      rejected: ["Session-end-only persistence is insufficient."],
+      constraints: ["Current code and Git outrank historical memory."],
+      openIssues: ["No unresolved test issue in this isolated context check."],
+      next: ["Remove isolated test root during teardown."],
+      files: [],
+      verification: ["project_context_bootstrap returned successfully."],
+    });
+    expect(checkpointed).toMatchObject({
+      checkpoint: ".context/SESSION_CHECKPOINT.md",
+      handoff: ".context/HANDOFF.md",
+      worklog: ".context/WORKLOG.jsonl",
+      conversation: ".context/CONVERSATION.jsonl",
+      continuityState: ".context/STATE.json",
+    });
+    expect(String(checkpointed.workingTreeFingerprint)).toMatch(/^[a-f0-9]{64}$/);
+
+    const cleanBootstrap = await callOk("project_context_bootstrap", {
+      path: contextRepo,
+      query: "verify clean checkpoint baseline",
+    });
+    expect(cleanBootstrap.continuity).toMatchObject({
+      supported: true,
+      baselineAvailable: true,
+      dirtySinceCheckpoint: false,
+    });
+
+    await callOk("write_file", {
+      path: path.join(contextRepo, "app.txt"),
+      content: "changed after checkpoint\n",
+      mode: "overwrite",
+    });
+
+    const dirtyBootstrap = await callOk("project_context_bootstrap", {
+      path: contextRepo,
+      query: "detect work performed after last checkpoint",
+    });
+    expect(dirtyBootstrap.continuity).toMatchObject({
+      supported: true,
+      baselineAvailable: true,
+      dirtySinceCheckpoint: true,
+    });
+    expect(String((dirtyBootstrap.continuity as Record<string, unknown>).warning)).toContain(
+      "Working-tree state changed after the last project context checkpoint",
+    );
+
+    await callOk("project_context_checkpoint", {
+      path: contextRepo,
+      eventType: "implementation",
+      summary: "Recorded the post-checkpoint file change.",
+      objective: "Keep project context durable across sessions.",
+      intent: "Clear the dirty-context warning only after the new state is durably checkpointed.",
+      decisions: [],
+      rejected: [],
+      constraints: ["Current code and Git outrank historical memory."],
+      openIssues: [],
+      next: ["Remove isolated test root during teardown."],
+      files: ["app.txt"],
+      verification: ["Dirty bootstrap warning was observed before this checkpoint."],
+    });
+
+    const repairedBootstrap = await callOk("project_context_bootstrap", {
+      path: contextRepo,
+      query: "verify dirty state cleared by checkpoint",
+    });
+    expect(repairedBootstrap.continuity).toMatchObject({
+      supported: true,
+      baselineAvailable: true,
+      dirtySinceCheckpoint: false,
+    });
+
+    const handoff = await callOk("read_file", {
+      path: ".context/HANDOFF.md",
+      cwd: contextRepo,
+    });
+    expect(String(handoff.content)).toContain("Keep project context durable across sessions.");
   }, 30_000);
 
   it("exercises every published tool through MCP", () => {

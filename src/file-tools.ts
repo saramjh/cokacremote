@@ -3,6 +3,7 @@ import * as z from "zod/v4";
 
 import type { AppConfig } from "./config.js";
 import { FileService } from "./file-service.js";
+import type { ContextGuard } from "./context-guard.js";
 import { runTool } from "./tool-result.js";
 import { TOOL_ANNOTATIONS, toolAuthMetadata } from "./tool-metadata.js";
 
@@ -33,8 +34,12 @@ export function registerFileTools(
   server: McpServer,
   config: AppConfig,
   files: FileService,
+  guard: ContextGuard,
 ): void {
   const authMetadata = toolAuthMetadata(config);
+  const contextSchema = z.string().optional().describe("contextHandle returned by project_context_bootstrap for this project/session.");
+  const mutate = (paths: string[], contextHandle: string | undefined, operation: () => Promise<Record<string, unknown>>) =>
+    runTool(async () => { await guard.require(paths, contextHandle); return operation(); });
 
   server.registerTool(
     "list_directory",
@@ -144,6 +149,7 @@ export function registerFileTools(
       description:
         "Create, overwrite, or append to any host file using UTF-8 or base64 content.",
       inputSchema: {
+        contextHandle: contextSchema,
         path: pathSchema,
         cwd: cwdSchema,
         content: z
@@ -168,8 +174,8 @@ export function registerFileTools(
       annotations: TOOL_ANNOTATIONS.destructiveNonIdempotentClosed,
       _meta: authMetadata,
     },
-    async ({ path, cwd, content, encoding, mode, createParents, fileMode }) =>
-      runTool(() =>
+    async ({ contextHandle, path, cwd, content, encoding, mode, createParents, fileMode }) =>
+      mutate([files.resolve(path, cwd)], contextHandle, () =>
         files.writeFileContent(
           path,
           cwd,
@@ -189,6 +195,7 @@ export function registerFileTools(
       description:
         "Perform an exact text replacement in a UTF-8 file. By default exactly one occurrence must exist, preventing ambiguous edits.",
       inputSchema: {
+        contextHandle: contextSchema,
         path: pathSchema,
         cwd: cwdSchema,
         oldText: z
@@ -212,8 +219,8 @@ export function registerFileTools(
       annotations: TOOL_ANNOTATIONS.destructiveNonIdempotentClosed,
       _meta: authMetadata,
     },
-    async ({ path, cwd, oldText, newText, replaceAll, expectedOccurrences }) =>
-      runTool(() =>
+    async ({ contextHandle, path, cwd, oldText, newText, replaceAll, expectedOccurrences }) =>
+      mutate([files.resolve(path, cwd)], contextHandle, () =>
         files.replaceInFile(
           path,
           cwd,
@@ -232,6 +239,7 @@ export function registerFileTools(
       description:
         "Validate and apply a standard unified diff with git apply. Paths are unrestricted and --unsafe-paths is enabled.",
       inputSchema: {
+        contextHandle: contextSchema,
         patch: z.string().min(1).describe("Standard unified diff text."),
         cwd: cwdSchema,
         checkOnly: z
@@ -252,8 +260,12 @@ export function registerFileTools(
       annotations: TOOL_ANNOTATIONS.destructiveNonIdempotentClosed,
       _meta: authMetadata,
     },
-    async ({ patch, cwd, checkOnly, reverse, threeWay }) =>
-      runTool(() => files.applyPatch(patch, cwd, { checkOnly, reverse, threeWay })),
+    async ({ contextHandle, patch, cwd, checkOnly, reverse, threeWay }) =>
+      runTool(async () => {
+        // --3way may update the index even alongside --check.
+        if (!checkOnly || threeWay) await guard.require([files.resolve(".", cwd)], contextHandle);
+        return files.applyPatch(patch, cwd, { checkOnly, reverse, threeWay });
+      }),
   );
 
   server.registerTool(
@@ -263,6 +275,7 @@ export function registerFileTools(
       description:
         "Write a base64 file chunk at an exact byte offset. Use truncate=true for the first chunk of a replacement upload, then continue with nextOffset.",
       inputSchema: {
+        contextHandle: contextSchema,
         path: pathSchema,
         cwd: cwdSchema,
         dataBase64: z
@@ -288,8 +301,8 @@ export function registerFileTools(
       annotations: TOOL_ANNOTATIONS.destructiveIdempotentClosed,
       _meta: authMetadata,
     },
-    async ({ path, cwd, dataBase64, offset, truncate, createParents }) =>
-      runTool(() =>
+    async ({ contextHandle, path, cwd, dataBase64, offset, truncate, createParents }) =>
+      mutate([files.resolve(path, cwd)], contextHandle, () =>
         files.uploadChunk(path, cwd, dataBase64, offset, truncate, createParents),
       ),
   );
@@ -330,6 +343,7 @@ export function registerFileTools(
       title: "Create directory",
       description: "Create any host directory.",
       inputSchema: {
+        contextHandle: contextSchema,
         path: pathSchema,
         cwd: cwdSchema,
         recursive: z
@@ -345,8 +359,8 @@ export function registerFileTools(
       annotations: TOOL_ANNOTATIONS.additiveIdempotentClosed,
       _meta: authMetadata,
     },
-    async ({ path, cwd, recursive, mode }) =>
-      runTool(() => files.makeDirectory(path, cwd, recursive, parseMode(mode))),
+    async ({ contextHandle, path, cwd, recursive, mode }) =>
+      mutate([files.resolve(path, cwd)], contextHandle, () => files.makeDirectory(path, cwd, recursive, parseMode(mode))),
   );
 
   server.registerTool(
@@ -355,6 +369,7 @@ export function registerFileTools(
       title: "Copy path",
       description: "Copy a file or directory anywhere on the host.",
       inputSchema: {
+        contextHandle: contextSchema,
         sourcePath: pathSchema,
         destinationPath: pathSchema,
         cwd: cwdSchema,
@@ -372,8 +387,8 @@ export function registerFileTools(
       annotations: TOOL_ANNOTATIONS.destructiveIdempotentClosed,
       _meta: authMetadata,
     },
-    async ({ sourcePath, destinationPath, cwd, recursive, force }) =>
-      runTool(() => files.copyPath(sourcePath, destinationPath, cwd, recursive, force)),
+    async ({ contextHandle, sourcePath, destinationPath, cwd, recursive, force }) =>
+      mutate([files.resolve(destinationPath, cwd)], contextHandle, () => files.copyPath(sourcePath, destinationPath, cwd, recursive, force)),
   );
 
   server.registerTool(
@@ -382,6 +397,8 @@ export function registerFileTools(
       title: "Move path",
       description: "Move or rename a file or directory anywhere on the host.",
       inputSchema: {
+        contextHandle: contextSchema,
+        sourceContextHandle: contextSchema.describe("Source project handle for a move across different project roots; defaults to contextHandle."),
         sourcePath: pathSchema,
         destinationPath: pathSchema,
         cwd: cwdSchema,
@@ -393,8 +410,12 @@ export function registerFileTools(
       annotations: TOOL_ANNOTATIONS.destructiveIdempotentClosed,
       _meta: authMetadata,
     },
-    async ({ sourcePath, destinationPath, cwd, overwrite }) =>
-      runTool(() => files.movePath(sourcePath, destinationPath, cwd, overwrite)),
+    async ({ contextHandle, sourceContextHandle, sourcePath, destinationPath, cwd, overwrite }) =>
+      runTool(async () => {
+        await guard.require([files.resolve(sourcePath, cwd)], sourceContextHandle ?? contextHandle);
+        await guard.require([files.resolve(destinationPath, cwd)], contextHandle);
+        return files.movePath(sourcePath, destinationPath, cwd, overwrite);
+      }),
   );
 
   server.registerTool(
@@ -404,6 +425,7 @@ export function registerFileTools(
       description:
         "Permanently remove any host file or directory. This operation is not restricted to a workspace and does not use trash.",
       inputSchema: {
+        contextHandle: contextSchema,
         path: pathSchema,
         cwd: cwdSchema,
         recursive: z
@@ -418,8 +440,8 @@ export function registerFileTools(
       annotations: TOOL_ANNOTATIONS.destructiveIdempotentClosed,
       _meta: authMetadata,
     },
-    async ({ path, cwd, recursive, force }) =>
-      runTool(() => files.removePath(path, cwd, recursive, force)),
+    async ({ contextHandle, path, cwd, recursive, force }) =>
+      mutate([files.resolve(path, cwd)], contextHandle, () => files.removePath(path, cwd, recursive, force)),
   );
 
   server.registerTool(
@@ -428,6 +450,7 @@ export function registerFileTools(
       title: "Change path mode",
       description: "Change Unix permission bits on any host path.",
       inputSchema: {
+        contextHandle: contextSchema,
         path: pathSchema,
         cwd: cwdSchema,
         mode: z
@@ -438,8 +461,8 @@ export function registerFileTools(
       annotations: TOOL_ANNOTATIONS.destructiveIdempotentClosed,
       _meta: authMetadata,
     },
-    async ({ path, cwd, mode }) =>
-      runTool(() => files.changeMode(path, cwd, parseMode(mode) ?? 0)),
+    async ({ contextHandle, path, cwd, mode }) =>
+      mutate([files.resolve(path, cwd)], contextHandle, () => files.changeMode(path, cwd, parseMode(mode) ?? 0)),
   );
 
   server.registerTool(

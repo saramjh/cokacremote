@@ -32,6 +32,69 @@ function rpcError(response: Response, status: number, message: string): void {
   });
 }
 
+function decodeFormComponent(value: string): string {
+  const plusAsSpace = value.replaceAll("+", " ");
+  try {
+    return decodeURIComponent(plusAsSpace);
+  } catch {
+    return plusAsSpace;
+  }
+}
+
+function parseBasicAuthHeader(
+  headerValue: string | undefined,
+): { clientId: string; clientSecret: string } | undefined {
+  const match = headerValue?.match(/^Basic\s+(.+)$/i);
+  if (!match?.[1]) {
+    return undefined;
+  }
+  let decoded: string;
+  try {
+    decoded = Buffer.from(match[1].trim(), "base64").toString("utf8");
+  } catch {
+    return undefined;
+  }
+  const separator = decoded.indexOf(":");
+  if (separator < 0) {
+    return undefined;
+  }
+  return {
+    clientId: decodeFormComponent(decoded.slice(0, separator)),
+    clientSecret: decodeFormComponent(decoded.slice(separator + 1)),
+  };
+}
+
+function authHeaderKind(headerValue: string | undefined): "basic" | "bearer" | "other" | "none" {
+  if (!headerValue) {
+    return "none";
+  }
+  if (/^Basic\s+/i.test(headerValue)) {
+    return "basic";
+  }
+  if (/^Bearer\s+/i.test(headerValue)) {
+    return "bearer";
+  }
+  return "other";
+}
+
+function isOAuthObservedPath(pathname: string): boolean {
+  return (
+    pathname === "/authorize" ||
+    pathname === "/token" ||
+    pathname === "/register" ||
+    pathname === "/revoke" ||
+    pathname.startsWith("/.well-known/oauth-")
+  );
+}
+
+function stringField(source: unknown, key: string): string | undefined {
+  if (!source || typeof source !== "object" || Array.isArray(source)) {
+    return undefined;
+  }
+  const value = (source as Record<string, unknown>)[key];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
 function rpcMethod(body: unknown): string | undefined {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return undefined;
@@ -62,29 +125,78 @@ export async function startHttpServer(
     app.set("trust proxy", config.trustProxyHops);
   }
   app.use((request, response, next) => {
-    if (request.path !== config.endpoint) {
+    const observedPath = request.originalUrl.split("?")[0] || request.path;
+    const isMcp = request.path === config.endpoint;
+    const isOAuth = isOAuthObservedPath(request.path);
+    if (!isMcp && !isOAuth) {
       next();
       return;
     }
     const requestId = randomUUID();
     const startedAt = performance.now();
     let logged = false;
+    let errorCode: string | undefined;
+    let errorDescription: string | undefined;
     response.set("X-Request-Id", requestId);
+
+    if (isOAuth) {
+      const originalJson = response.json.bind(response);
+      response.json = ((body: unknown) => {
+        if (response.statusCode >= 400 && body && typeof body === "object" && !Array.isArray(body)) {
+          errorCode = stringField(body, "error");
+          errorDescription = stringField(body, "error_description");
+        }
+        return originalJson(body);
+      }) as Response["json"];
+    }
+
     const logCompletion = (outcome: "completed" | "aborted") => {
       if (logged) {
         return;
       }
       logged = true;
+      if (isMcp) {
+        console.log(
+          JSON.stringify({
+            event: "mcp_request",
+            requestId,
+            httpMethod: request.method,
+            rpcMethod: rpcMethod(request.body),
+            toolName: rpcToolName(request.body),
+            status: response.statusCode,
+            outcome,
+            durationMs: Math.round((performance.now() - startedAt) * 10) / 10,
+          }),
+        );
+        return;
+      }
+      const queryOrBody = request.method === "GET" ? request.query : request.body;
+      const locationHeader = response.getHeader("location");
+      if (typeof locationHeader === "string") {
+        try {
+          const parsedLocation = new URL(locationHeader);
+          errorCode ??= parsedLocation.searchParams.get("error") ?? undefined;
+          errorDescription ??= parsedLocation.searchParams.get("error_description") ?? undefined;
+        } catch {
+          // Ignore non-URL Location values.
+        }
+      }
       console.log(
         JSON.stringify({
-          event: "mcp_request",
+          event: "oauth_request",
           requestId,
           httpMethod: request.method,
-          rpcMethod: rpcMethod(request.body),
-          toolName: rpcToolName(request.body),
+          path: observedPath,
           status: response.statusCode,
           outcome,
           durationMs: Math.round((performance.now() - startedAt) * 10) / 10,
+          authHeaderKind: authHeaderKind(request.header("authorization")),
+          grantType: stringField(queryOrBody, "grant_type"),
+          hasResource: Boolean(stringField(queryOrBody, "resource")),
+          hasRedirectUri: Boolean(stringField(queryOrBody, "redirect_uri")),
+          hasScope: Boolean(stringField(queryOrBody, "scope")),
+          ...(errorCode ? { errorCode } : {}),
+          ...(errorDescription ? { errorDescription } : {}),
         }),
       );
     };
@@ -120,7 +232,8 @@ export async function startHttpServer(
     } satisfies AuthRouterOptions;
     const oauthMetadata = {
       ...createOAuthMetadata(oauthRouterOptions),
-      revocation_endpoint_auth_methods_supported: ["client_secret_post", "none"],
+      token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic", "none"],
+      revocation_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic", "none"],
     };
     const issuerPath = oauthProvider.issuerUrl.pathname.replace(/\/$/, "");
     const oauthMetadataPath = `/.well-known/oauth-authorization-server${issuerPath}`;
@@ -134,10 +247,56 @@ export async function startHttpServer(
       }
       next();
     });
+    const urlencodedParser = express.urlencoded({ extended: false });
+    app.use(["/token", "/revoke"], urlencodedParser, (request, response, next) => {
+      if (request.method !== "POST") {
+        next();
+        return;
+      }
+      const basic = parseBasicAuthHeader(request.header("authorization"));
+      if (basic) {
+        const body = (
+          request.body && typeof request.body === "object" && !Array.isArray(request.body)
+            ? request.body
+            : {}
+        ) as Record<string, unknown>;
+        if (
+          (typeof body.client_id === "string" && body.client_id !== basic.clientId) ||
+          (typeof body.client_secret === "string" && body.client_secret !== basic.clientSecret)
+        ) {
+          response.status(400).json({
+            error: "invalid_request",
+            error_description: "Conflicting client credentials in Basic header and request body",
+          });
+          return;
+        }
+        body.client_id ??= basic.clientId;
+        if (basic.clientSecret) {
+          body.client_secret ??= basic.clientSecret;
+        }
+        request.body = body;
+      }
+      next();
+    });
     app.use(mcpAuthRouter(oauthRouterOptions));
   }
   const authenticate = createBearerAuth(config, oauthProvider);
   const parseMcpJson = express.json({ limit: config.maxRequestBody });
+
+  app.use(config.endpoint, (request, response, next) => {
+    response.set({
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+      "Access-Control-Allow-Headers":
+        "Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID",
+      "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
+    });
+    if (request.method === "OPTIONS") {
+      response.status(204).end();
+      return;
+    }
+    next();
+  });
 
   app.get("/health", (_request, response) => {
     response.json({

@@ -67,7 +67,7 @@ Typical tasks include:
 - "Install Node.js packages and build the project."
 - "Upload a file, verify its hash, and move it into place."
 
-Internally, these actions are provided through 20 MCP tools for shell execution, long-running processes, and filesystem operations.
+Internally, these actions are provided through MCP tools for shell execution, long-running processes, filesystem operations, browser automation when enabled, and a local project-context layer enabled globally by default.
 
 ## How it works
 
@@ -109,7 +109,32 @@ The MCP transport is stateless, but long-running command sessions are kept in me
 
 Relative paths are resolved from `MCP_DEFAULT_CWD`, while absolute paths and `~/...` paths are also allowed. Uploads and downloads use base64 chunk transfer with `nextOffset`.
 
-The server provides 20 tools in total. `remove_path` permanently deletes targets without using a trash folder, and `apply_patch` uses the host's `git apply --unsafe-paths`.
+### Project context
+
+The local project-context extension keeps project/session continuity without requiring another model or external service:
+
+- `project_context_bootstrap`: fast session-boundary bootstrap from Git, current/checkpoint/handoff documents, local Serena memory files, and local Ponytail policy. It compares the current Git working-tree fingerprint with `.context/STATE.json` from the last checkpoint and warns when code/files changed without a new checkpoint.
+- `project_context_recall`: on-demand deep historical/semantic retrieval. Serena uses one child MCP session per recall; claude-mem is skipped when its corpus is empty.
+- `project_context_checkpoint`: rolling project/conversation checkpoint after meaningful decisions, reversals, new constraints, blockers, milestones, material changes, or handoff. It also saves a Git working-tree fingerprint baseline in `.context/STATE.json`.
+- `project_context_health`: verifies helper availability and persistence health.
+
+The fast path does not spawn Serena, claude-mem, Headroom, or another LLM. No new paid API, vector database, or project registration is required. Resolve a new project from its natural cwd/workdir/path; the first checkpoint initializes `.context/` lazily. Root instructions and the requested path's ancestor instructions are included; archived/template documents and unrelated child-package instructions are excluded by default. Discovery is bounded and reports its limits.
+
+Bootstrap bounds the serialized tool result, including both text and structured content, to **20KiB UTF-8 bytes**. This is an observable navigation budget, not an exact token count. Excerpts carry `truncated`/`needsDetail` and file paths; read relevant instructions/current documents in full before material work. Local memories are limited to one short excerpt; Ponytail is a policy pointer. Oversized durable state keeps short objective/intent/summary excerpts plus a required-detail pointer for complete constraints and decisions.
+
+File mutations, shell/script starts, and nonempty process stdin require the explicit `contextHandle` returned by bootstrap. Without it, the default gate returns `CONTEXT_REQUIRED` before running the action. Read/inspect tools and process termination remain available for recovery. Handles are held in shared services, independent of HTTP transport sessions; they are scoped to the resolved project and invalidated by HEAD/branch changes, 30 minutes of inactivity, or server restart. A cross-project `move_path` requires a destination `contextHandle` and a `sourceContextHandle` for the source. Shell/script and unsafe patch scopes are their declared workdir/cwd: this is a continuity guard, not a sandbox or command-effect analyzer. Local tools outside this MCP server remain outside the gate.
+
+A normal client flow is: bootstrap once at a project/session boundary, read context, retain `contextHandle` for subsequent mutation calls, and checkpoint meaningful events. On `CONTEXT_REQUIRED`, bootstrap the supplied path and retry once; repeated failure needs scope/handle inspection. Clients must renew after resume/clear/compaction and avoid sharing handles across conversations. Globally installed client lifecycle hooks are **not** implemented by this server change; server enforcement does not prove automatic context injection in every coding client or that a model understood the result.
+
+Checkpoint updates preserve omitted objective/intent and add durable decisions, rejected alternatives, constraints and open issues. Supplied nonempty next/files/verification lists replace their prior values. Retained test results keep their original `verificationEvidence` time/tree binding; bootstrap reports `verificationFreshness` independently so a new implementation checkpoint cannot make old tests appear current. Use `clearFields` to clear and `replaceFields` to explicitly replace a durable list; superseded history stays in the journal. Supply a stable `eventId` for retry deduplication and echo the latest bootstrap/checkpoint `revision` as `baseRevision` for conflict rejection. Legacy calls without `baseRevision` are serialized but cannot detect a stale writer's intent. Existing markdown checkpoints migrate automatically on the first structured checkpoint.
+
+`.context/CONVERSATION.jsonl` is the durable commit journal and `.context/SNAPSHOT.json` is its structured snapshot; markdown and `STATE.json` are reproducible views. Bootstrap can rewrite reproducible views during crash recovery, so its tool hints declare writes rather than promising read-only operation. Preparation failures preserve the published checkpoint; a crash after journal commit is recovered at bootstrap/retry. Publication failures after commit return `committed: true, recoveryRequired: true`; rebootstrap rather than inventing a new event. Local OS-process locks serialize writers, and CAS rejects concurrent writers using the same revision. Events are capped at 128KiB and ordinary journal recovery reads a bounded tail. Compatibility WORKLOG/DECISIONS output is secondary to the commit journal. Fsync and process-kill recovery are covered; full power-loss/filesystem durability is not established.
+
+Fingerprinting hashes HEAD, branch identity, staged and unstaged diffs separately, and untracked content, excluding `.context/**` and `.serena/**`. Missing/malformed baselines and non-Git projects report `freshness: "unknown"` and `dirtySinceCheckpoint: null`. A Git command failure yields unknown instead of an invented clean baseline. Fingerprint schema changes cause old baselines to require revalidation. Working-tree freshness is checked at bootstrap/checkpoint, not by rehashing all files on every tool call. Runtime/DB changes outside Git require separate optional probes, which are not installed here.
+
+Current code/Git establishes implementation facts; user requirements and accepted prohibitions govern intended behavior. Historical memory cannot override either.
+
+The base server plus the project-context extension currently publishes 24 tools when browser tools are disabled. `remove_path` permanently deletes targets without using a trash folder, and `apply_patch` uses the host's `git apply --unsafe-paths`.
 
 ### Tool safety and authentication metadata
 
@@ -117,9 +142,10 @@ Every tool explicitly publishes all four MCP safety hints. The values describe t
 
 | Behavior | Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
 |---|---|---:|---:|---:|---:|
-| Read-only, closed world | `list_directory`, `stat_path`, `read_file`, `download_file`, `hash_file`, `read_process`, `list_processes` | `true` | `false` | `true` | `false` |
+| Read-only, closed world | `list_directory`, `stat_path`, `read_file`, `download_file`, `hash_file`, `read_process`, `list_processes`, `project_context_recall`, `project_context_health` | `true` | `false` | `true` | `false` |
 | Additive and idempotent | `make_directory` | `false` | `false` | `true` | `false` |
-| Destructive and idempotent | `upload_file`, `copy_path`, `move_path`, `remove_path`, `chmod_path` | `false` | `true` | `true` | `false` |
+| Additive and non-idempotent, closed world | `project_context_checkpoint` | `false` | `false` | `false` | `false` |
+| Destructive and idempotent | `upload_file`, `copy_path`, `move_path`, `remove_path`, `chmod_path`, `project_context_bootstrap` | `false` | `true` | `true` | `false` |
 | Destructive and non-idempotent, closed world | `write_file`, `replace_in_file`, `apply_patch`, `terminate_process` | `false` | `true` | `false` | `false` |
 | Destructive and non-idempotent, open world | `exec_command`, `run_script`, `write_stdin` | `false` | `true` | `false` | `true` |
 
@@ -142,7 +168,7 @@ These annotations are advisory client metadata, not access control. They do not 
 - If an older client sends a stale `Mcp-Session-Id` header, the server ignores it for request processing.
 - An authenticated `GET /mcp` or `DELETE /mcp` request returning `405 Method Not Allowed` is expected. Missing or invalid authentication may produce `401 Unauthorized` before the request reaches that method check. The server does not maintain a server-push SSE session.
 - MCP transport sessions and command process `sessionId` values are unrelated. A process `sessionId` returned by `exec_command` can be reused by later HTTP requests to `write_stdin`, `read_process`, and `terminate_process`.
-- Running and retained process state is stored in service memory and is lost when the service restarts.
+- Running and retained process state, plus context handles, are stored in shared service memory and are lost when the service restarts. Repo-local checkpoint journals survive restarts.
 
 ## Requirements
 
@@ -342,10 +368,19 @@ npm run build
 The default tests use a real Streamable HTTP MCP client and cover:
 
 - Bearer authentication, stateless request processing, and request tracing headers
-- Success paths, failure paths, and input boundary cases for all 20 tools
+- Success paths, failure paths, and input boundary cases for all 24 tools (browser disabled)
 - Interactive stdin, output pagination, timeouts, termination, and completed-process retention
 - UTF-8 character boundaries, strict base64 validation, file modes, and copy/move conflicts
 - Unified diff validation, application, reverse application, and 3-way application
+
+The isolated context acceptance suite also covers semantic preservation, index/branch drift, bounded output, default cold-action gating, worktree handle isolation, CAS across OS processes, and journal recovery after actual SIGKILL:
+
+```bash
+npx vitest run --config validation/vitest.config.ts
+npx tsc --project validation/tsconfig.json --noEmit
+```
+
+Preimplementation and post-change evidence are kept separately under `validation/results/`; see `validation/IMPROVEMENT.md` for results and remaining client-integration limits.
 
 ### Full E2E verification against a running external MCP server
 
@@ -425,3 +460,39 @@ This includes, but is not limited to:
 The user assumes full responsibility for all consequences arising from the use of this software, whether such use was intended, authorized, or foreseeable.
 
 **ALL RISKS ASSOCIATED WITH USE ARE BORNE BY THE USER**
+
+## Browser automation: ego-lite first (macOS)
+
+When `MCP_ENABLE_BROWSER_TOOLS=true`, `browse_and_execute` prefers the locally installed
+[ego-lite](https://github.com/citrolabs/ego-lite) `ego-browser` CLI. This is the
+**automation backend**, not a change to the user's default system browser.
+The legacy `browser-harness` (Crawl4AI, Chrome CDP, Playwright, Browser-Use) remains available.
+
+- Default engine: `ego` (env `MCP_BROWSER_ENGINE=legacy` selects the legacy harness).
+- Override per tool call: `engine: "ego" | "legacy"`.
+- Set `MCP_EGO_BROWSER_BIN=/absolute/path/to/ego-browser` if it is not at `~/.local/bin/ego-browser`.
+- `workspace` (letters/numbers/`_`/`-`) labels each *fresh, temporary* ego Task Space for audit.
+  Task Spaces are closed after each call. A workspace label is **not** a separate
+  cookie/login profile; do not assume project authentication isolation.
+- Supported ego actions in `action_description`: empty (navigate/read),
+  `click: CSS_SELECTOR`, `fill: CSS_SELECTOR || text`, `type: CSS_SELECTOR || text`,
+  `press: CSS_SELECTOR || Key`. The selectors are interpreted inside the ego page.
+  General natural language actions and `VISUAL_SOLVE` are routed to the adaptive legacy
+  harness; ego-lite does not independently interpret arbitrary instructions.
+- `allowFallback: false` requires the selected engine to succeed; it prevents
+  fallback for the ego path. Default `true` permits safe fallback if ego is not
+  installed or if a read-only browser task fails. An action with uncertain
+  side effects is **never automatically retried** through another engine.
+- Total tool timeout (`timeoutMs`) is shared by the ego attempt and any fallback.
+- Session challenges, CAPTCHA, and website-specific policies are not universally
+  bypassed by this backend. Interactive verification may require user input.
+
+The `ego-browser nodejs` CLI requires EOF on stdin. The integrated adapter closes
+its child process stdin explicitly, records a bounded text/semantic snapshot,
+and closes its Task Space on success or error. Chrome CDP port 9222 is unaffected.
+
+Configuration changes take effect only when the MCP server process is restarted.
+When there are active managed process sessions, coordinate that restart to avoid
+losing process handles or interrupting ongoing workflows.
+
+Regression checks: `npm run typecheck`, `npm run build`, `npm test`.

@@ -26,6 +26,7 @@ export interface AppConfig {
   maxProcesses: number;
   maxFileChunkBytes: number;
   maxEditFileBytes: number;
+  enableBrowserTools: boolean;
 }
 
 function parseBoolean(value: string | undefined, fallback: boolean): boolean {
@@ -214,6 +215,10 @@ export function loadConfig(
       64 * 1024 * 1024,
       "MCP_MAX_EDIT_FILE_BYTES",
       4096,
+    ),
+    enableBrowserTools: parseBoolean(
+      env.MCP_ENABLE_BROWSER_TOOLS,
+      !Boolean(process.env.VITEST || env.VITEST || process.env.NODE_ENV === "test"),
     ),
   };
 }

@@ -5,6 +5,7 @@ import type { AppConfig } from "./config.js";
 import { FileService } from "./file-service.js";
 import { ProcessManager } from "./process-manager.js";
 import { runScript } from "./script-runner.js";
+import type { ContextGuard } from "./context-guard.js";
 import { runTool } from "./tool-result.js";
 import { TOOL_ANNOTATIONS, toolAuthMetadata } from "./tool-metadata.js";
 
@@ -20,8 +21,10 @@ export function registerExecTools(
   config: AppConfig,
   processManager: ProcessManager,
   fileService: FileService,
+  guard: ContextGuard,
 ): void {
   const authMetadata = toolAuthMetadata(config);
+  const contextSchema = z.string().optional().describe("contextHandle from bootstrap for this project/session; shell scope is its workdir.");
   const environmentSchema = z
     .record(z.string(), z.string())
     .optional()
@@ -61,6 +64,7 @@ export function registerExecTools(
       description:
         "Run an unrestricted shell command on the host. The command inherits the MCP server's full OS permissions, environment, filesystem, and network access. A successful start always returns a process session ID, current process state, and retained output; poll a running process with read_process or write_stdin.",
       inputSchema: {
+        contextHandle: contextSchema,
         cmd: z.string().min(1).describe("Shell command or script to execute."),
         workdir: z
           .string()
@@ -91,7 +95,7 @@ export function registerExecTools(
       annotations: TOOL_ANNOTATIONS.destructiveNonIdempotentOpen,
       _meta: authMetadata,
     },
-    async ({
+    async ({ contextHandle,
       cmd,
       workdir,
       shell,
@@ -104,6 +108,7 @@ export function registerExecTools(
     }) =>
       runTool(async () => {
         const cwd = fileService.resolve(".", workdir);
+        await guard.require([cwd], contextHandle);
         const executable = shell || config.defaultShell;
         const sessionId = processManager.start({
           executable,
@@ -115,6 +120,7 @@ export function registerExecTools(
           stdin,
         });
         await processManager.waitForExit(sessionId, yieldTimeMs);
+        guard.bindProcess(sessionId, cwd);
         const result = await processManager.read(sessionId, {
           maxOutputBytes,
         });
@@ -129,6 +135,7 @@ export function registerExecTools(
       description:
         "Write a supplied script to a temporary executable file and run it with Bash, sh, Node.js, Python, or an arbitrary interpreter. Execution is unrestricted and has the MCP server's full host permissions. A successful start always returns a process session ID, current process state, and retained output.",
       inputSchema: {
+        contextHandle: contextSchema,
         runtime: z
           .enum(["bash", "sh", "node", "python", "custom"])
           .default("bash")
@@ -170,7 +177,7 @@ export function registerExecTools(
       annotations: TOOL_ANNOTATIONS.destructiveNonIdempotentOpen,
       _meta: authMetadata,
     },
-    async ({
+    async ({ contextHandle,
       runtime,
       script,
       workdir,
@@ -185,10 +192,12 @@ export function registerExecTools(
       keepScript,
     }) =>
       runTool(async () => {
+        const cwd = fileService.resolve(".", workdir);
+        await guard.require([cwd], contextHandle);
         const result = await runScript(processManager, {
           runtime,
           script,
-          cwd: fileService.resolve(".", workdir),
+          cwd,
           args,
           env,
           interpreter,
@@ -199,6 +208,7 @@ export function registerExecTools(
           maxOutputBytes,
           keepScript,
         });
+        guard.bindProcess(result.sessionId, cwd);
         return processResult(result);
       }),
   );
@@ -210,6 +220,7 @@ export function registerExecTools(
       description:
         "Write text to an existing process session, optionally close stdin, then return current process state and retained output with sequence numbers greater than afterSeq.",
       inputSchema: {
+        contextHandle: contextSchema,
         sessionId: sessionIdSchema,
         chars: z
           .string()
@@ -234,8 +245,9 @@ export function registerExecTools(
       annotations: TOOL_ANNOTATIONS.destructiveNonIdempotentOpen,
       _meta: authMetadata,
     },
-    async ({ sessionId, chars, closeStdin, afterSeq, yieldTimeMs, maxOutputBytes }) =>
+    async ({ contextHandle, sessionId, chars, closeStdin, afterSeq, yieldTimeMs, maxOutputBytes }) =>
       runTool(async () => {
+        if (chars || closeStdin) await guard.requireProcess(sessionId, contextHandle);
         await processManager.write(sessionId, chars, closeStdin);
         if (closeStdin) {
           await processManager.waitForExit(sessionId, yieldTimeMs);

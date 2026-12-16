@@ -70,7 +70,11 @@ function randomToken(): string {
 }
 
 const LOOPBACK_REDIRECT_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-const SUPPORTED_CLIENT_AUTH_METHODS = new Set(["none", "client_secret_post"]);
+const SUPPORTED_CLIENT_AUTH_METHODS = new Set([
+  "none",
+  "client_secret_post",
+  "client_secret_basic",
+]);
 const SUPPORTED_GRANT_TYPES = new Set(["authorization_code", "refresh_token"]);
 
 function clientMetadataProblem(value: unknown): string | undefined {
@@ -514,15 +518,21 @@ export class RemoteDevOAuthProvider implements OAuthServerProvider {
     );
   }
 
-  private validateResource(resource: URL | undefined): string {
-    if (!resource || resource.href !== this.resourceUrl.href) {
+  private resolveResource(resource: URL | undefined, fallback = this.resourceUrl.href): string {
+    if (!resource) {
+      return fallback;
+    }
+    const normalizedExpected = this.resourceUrl.href.replace(/\/+$/, "");
+    const normalizedActual = resource.href.replace(/\/+$/, "");
+    if (normalizedActual !== normalizedExpected) {
       throw new InvalidTargetError(`resource must be ${this.resourceUrl.href}`);
     }
-    return resource.href;
+    return this.resourceUrl.href;
   }
 
   private validateScopes(scopes: string[] | undefined): string[] {
-    const requested = scopes && scopes.length > 0 ? [...new Set(scopes)] : [...OAUTH_SCOPES];
+    const cleaned = scopes?.map((scope) => scope.trim()).filter(Boolean);
+    const requested = cleaned && cleaned.length > 0 ? [...new Set(cleaned)] : [...OAUTH_SCOPES];
     if (!requested.every((scope) => OAUTH_SCOPES.includes(scope as (typeof OAUTH_SCOPES)[number]))) {
       throw new InvalidScopeError("Only the mcp:tools scope is supported");
     }
@@ -546,7 +556,7 @@ export class RemoteDevOAuthProvider implements OAuthServerProvider {
     if (!(client.grant_types ?? ["authorization_code"]).includes("authorization_code")) {
       throw new UnauthorizedClientError("Client is not authorized for authorization_code");
     }
-    const resource = this.validateResource(params.resource);
+    const resource = this.resolveResource(params.resource);
     const scopes = this.validateScopes(params.scopes);
     const request = response.req as Request;
     const accessKey =
@@ -557,7 +567,7 @@ export class RemoteDevOAuthProvider implements OAuthServerProvider {
     const redirectOrigin = new URL(params.redirectUri).origin;
     response.set({
       "Content-Security-Policy":
-        `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${redirectOrigin}; base-uri 'none'; frame-ancestors 'none'`,
+        `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${redirectOrigin} https:; base-uri 'none'; frame-ancestors 'none'`,
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
     });
@@ -610,12 +620,15 @@ export class RemoteDevOAuthProvider implements OAuthServerProvider {
   ): Promise<OAuthTokens> {
     this.pruneAuthorizationCodes();
     const record = this.authorizationCodes.get(authorizationCode);
-    if (
-      !record ||
-      record.clientId !== client.client_id ||
-      record.redirectUri !== redirectUri ||
-      record.resource !== this.validateResource(resource)
-    ) {
+    if (!record || record.clientId !== client.client_id) {
+      throw new InvalidGrantError("Invalid authorization code binding");
+    }
+    const resolvedResource = this.resolveResource(resource, record.resource);
+    const redirectValid =
+      redirectUri !== undefined
+        ? record.redirectUri === redirectUri
+        : client.redirect_uris.length === 1;
+    if (!redirectValid || record.resource !== resolvedResource) {
       throw new InvalidGrantError("Invalid authorization code binding");
     }
     this.authorizationCodes.delete(authorizationCode);
@@ -643,7 +656,7 @@ export class RemoteDevOAuthProvider implements OAuthServerProvider {
     if (!client.grant_types?.includes("refresh_token")) {
       throw new UnauthorizedClientError("Client is not authorized for refresh_token");
     }
-    const resourceValue = this.validateResource(resource);
+    const resourceValue = this.resolveResource(resource);
     const requestedScopes = scopes ? this.validateScopes(scopes) : undefined;
     const result = await this.clientsStore.rotateRefreshToken(
       refreshToken,
